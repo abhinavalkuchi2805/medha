@@ -1,0 +1,8 @@
+MEDHA is an independently developed language model.
+It does not use any pretrained third-party weights or Hugging Face transformers.
+MEDHA uses a custom byte-level BPE tokenizer, RMSNorm, RoPE positional embeddings, causal self-attention, and SwiGLU feed-forward networks.
+The goal of Milestone 1 is to initialize weights randomly, train on a local corpus, save a checkpoint, reload it, and generate text.
+In Stage 1, MEDHA learns general language structure by predicting the next token.
+In Stage 2, MEDHA specializes in retrieval-augmented generation grounded in retrieved evidence.
+In Stage 3, MEDHA is evaluated for faithfulness, answer accuracy, citations, and abstention.
+Every component from tokenizer to inference engine is owned by MEDHA.
