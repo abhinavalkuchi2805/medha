@@ -1,0 +1,45 @@
+# MEDHA 0.5B Configuration
+# Independent Transformer architecture — zero pretrained dependencies
+
+model:
+  name: medha-500m
+  vocab_size: 32000
+  hidden_dim: 1280
+  num_layers: 20
+  num_heads: 20
+  num_kv_heads: 20
+  intermediate_dim: 4096
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_embeddings: true
+  init_std: 0.02
+
+tokenizer:
+  type: medha-bpe
+  vocab_size: 32000
+  min_frequency: 2
+  special_tokens:
+    - "<|pad|>"
+    - "<|bos|>"
+    - "<|eos|>"
+    - "<|unk|>"
+
+training:
+  seed: 42
+  batch_size: 4
+  gradient_accumulation_steps: 8
+  learning_rate: 3.0e-4
+  min_learning_rate: 3.0e-5
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  warmup_steps: 2000
+  max_steps: 100000
+  log_interval: 50
+  save_interval: 2000
+  eval_interval: 1000
+  dtype: bfloat16
+  checkpoint_dir: experiments/medha_500m/checkpoints
