@@ -23,6 +23,7 @@ class MedhaConfig:
     dropout: float = 0.0
     tie_embeddings: bool = True
     init_std: float = 0.02
+    gradient_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         if self.hidden_dim % self.num_heads != 0:

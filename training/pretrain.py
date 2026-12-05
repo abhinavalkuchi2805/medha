@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from data.dataset import PretrainTokenDataset
 from medha.config import load_config
@@ -87,9 +91,22 @@ def pretrain(
     resume_from: str | Path | None = None,
 ) -> Path:
     cfg = load_config(config_path)
-    set_seed(cfg.training.seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    rank = int(os.environ.get("RANK", "0"))
+    is_distributed = world_size > 1
+    is_main = rank == 0
+
+    if is_distributed:
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend=backend)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+
+    set_seed(cfg.training.seed + rank)
+
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     amp_dtype = get_amp_dtype(cfg.training.dtype, device)
 
     tokenizer = MedhaBPETokenizer.load(tokenizer_path)
@@ -100,15 +117,17 @@ def pretrain(
 
     dataset = _load_pretrain_dataset(data_path, tokenizer=tokenizer, seq_len=cfg.model.max_seq_len)
 
+    sampler = DistributedSampler(dataset, shuffle=True) if is_distributed else None
     dataloader = DataLoader(
         dataset,
         batch_size=cfg.training.batch_size,
-        shuffle=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
         drop_last=False,
     )
 
     val_loader: DataLoader | None = None
-    if val_data_path is not None:
+    if val_data_path is not None and is_main:
         val_dataset = _load_pretrain_dataset(
             val_data_path, tokenizer=tokenizer, seq_len=cfg.model.max_seq_len
         )
@@ -116,24 +135,39 @@ def pretrain(
 
     start_step = 0
     if resume_from is not None:
-        model, ckpt_info = load_checkpoint(resume_from, device=device)
+        raw_model, ckpt_info = load_checkpoint(resume_from, device=device)
         start_step = int(ckpt_info.get("step", 0))
-        print(f"[MEDHA] Resuming {model.config.name} from {resume_from} at step {start_step}")
+        if is_main:
+            print(f"[MEDHA] Resuming {raw_model.config.name} from {resume_from} at step {start_step}")
     else:
-        model = MedhaForCausalLM(cfg.model).to(device)
-        print(f"[MEDHA] Initialized {cfg.model.name} from scratch on {device}")
+        raw_model = MedhaForCausalLM(cfg.model).to(device)
+        if is_main:
+            print(
+                f"[MEDHA] Initialized {cfg.model.name} from scratch on {device} "
+                f"(world_size={world_size})"
+            )
 
-    param_count = model.count_parameters()
-    print(f"[MEDHA] Exact trainable parameters: {param_count:,}")
+    param_count = raw_model.count_parameters()
+    if is_main:
+        print(f"[MEDHA] Exact trainable parameters: {param_count:,}")
+
+    model: torch.nn.Module = (
+        DDP(raw_model, device_ids=[local_rank] if torch.cuda.is_available() else None)
+        if is_distributed
+        else raw_model
+    )
 
     optimizer = build_optimizer(
-        model=model,
+        model=raw_model,
         learning_rate=cfg.training.learning_rate,
         weight_decay=cfg.training.weight_decay,
         betas=(cfg.training.beta1, cfg.training.beta2),
     )
     if resume_from is not None:
         load_optimizer_state(resume_from, optimizer=optimizer, device=device)
+
+    use_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     max_steps = max_steps_override if max_steps_override is not None else cfg.training.max_steps
     ckpt_dir = Path(cfg.training.checkpoint_dir)
@@ -178,32 +212,34 @@ def pretrain(
                 assert loss is not None
                 scaled_loss = loss / grad_accum
 
-            scaled_loss.backward()
+            scaler.scale(scaled_loss).backward()
             accum_loss += loss.item() / grad_accum
 
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         last_loss = accum_loss
 
-        if (step + 1) % cfg.training.log_interval == 0 or step == start_step or step == max_steps - 1:
+        if is_main and ((step + 1) % cfg.training.log_interval == 0 or step == start_step or step == max_steps - 1):
             elapsed = time.time() - start_time
             print(
                 f"step {step + 1:>5}/{max_steps} | loss {last_loss:.4f} | "
                 f"lr {lr:.2e} | elapsed {elapsed:.1f}s"
             )
 
-        if val_loader is not None and (
+        if is_main and val_loader is not None and (
             (step + 1) % cfg.training.eval_interval == 0 or step == max_steps - 1
         ):
-            val_loss = _evaluate_val_loss(model, val_loader, device=device, amp_dtype=amp_dtype)
+            val_loss = _evaluate_val_loss(raw_model, val_loader, device=device, amp_dtype=amp_dtype)
             val_ppl = math.exp(min(val_loss, 20.0))
             print(f"[VAL] step {step + 1:>5}/{max_steps} | val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}")
 
-        if (step + 1) % cfg.training.save_interval == 0:
+        if is_main and (step + 1) % cfg.training.save_interval == 0:
             ckpt_path = ckpt_dir / f"medha_step_{step + 1}.pt"
             save_checkpoint(
                 path=ckpt_path,
-                model=model,
+                model=raw_model,
                 optimizer=optimizer,
                 step=step + 1,
                 loss=last_loss,
@@ -211,14 +247,20 @@ def pretrain(
             print(f"[MEDHA] Saved checkpoint -> {ckpt_path}")
 
     final_ckpt = ckpt_dir / "medha_final.pt"
-    save_checkpoint(
-        path=final_ckpt,
-        model=model,
-        optimizer=optimizer,
-        step=max_steps,
-        loss=last_loss,
-    )
-    print(f"[MEDHA] Training complete. Final checkpoint -> {final_ckpt}")
+    if is_main:
+        save_checkpoint(
+            path=final_ckpt,
+            model=raw_model,
+            optimizer=optimizer,
+            step=max_steps,
+            loss=last_loss,
+        )
+        print(f"[MEDHA] Training complete. Final checkpoint -> {final_ckpt}")
+
+    if is_distributed:
+        dist.barrier()
+        dist.destroy_process_group()
+
     return final_ckpt
 
 

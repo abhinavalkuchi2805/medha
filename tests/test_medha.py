@@ -10,6 +10,7 @@ import torch
 from fastapi.testclient import TestClient
 
 import api.server as api_server
+from data.preprocessing import tokenize_corpus_to_npy
 from evaluation.faithfulness import context_overlap_score
 from evaluation.perplexity import evaluate_perplexity
 from evaluation.rag_benchmark import run_rag_benchmark
@@ -131,6 +132,28 @@ class TestMedhaArchitecture(unittest.TestCase):
         out = generate(model, prompt_ids, max_new_tokens=6, temperature=0.0, repetition_penalty=1.5)
         self.assertEqual(out.shape, (1, 9))
 
+    def test_gradient_checkpointing_backward(self) -> None:
+        cfg = MedhaConfig(
+            name="medha-ckpt-test",
+            vocab_size=64,
+            hidden_dim=32,
+            num_layers=2,
+            num_heads=2,
+            num_kv_heads=2,
+            intermediate_dim=64,
+            max_seq_len=32,
+            dropout=0.0,
+            gradient_checkpointing=True,
+        )
+        model = MedhaForCausalLM(cfg)
+        model.train()
+        input_ids = torch.randint(0, cfg.vocab_size, (2, 10))
+        _, loss, _ = model(input_ids, labels=input_ids)
+        assert loss is not None
+        loss.backward()
+        grad_norm = sum(p.grad.abs().sum().item() for p in model.parameters() if p.grad is not None)
+        self.assertGreater(grad_norm, 0.0)
+
 
 class TestMedhaTokenizerAndPipelines(unittest.TestCase):
     def test_tokenizer_round_trip(self) -> None:
@@ -148,6 +171,33 @@ class TestMedhaTokenizerAndPipelines(unittest.TestCase):
         self.assertEqual(ids[0], reloaded.bos_id)
         self.assertEqual(ids[-1], reloaded.eos_id)
         self.assertEqual(reloaded.decode(ids, skip_special_tokens=True), text)
+
+    def test_preprocessing_dedup_and_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            raw = tmp / "corpus.txt"
+            doc = "MEDHA is an independent language model.\n\n"
+            # Repeat same paragraph twice (should dedup) + add 4 unique paragraphs
+            unique = "\n\n".join(f"Paragraph {i}: MEDHA uses RMSNorm and SwiGLU." for i in range(6))
+            raw.write_text(doc + doc + unique, encoding="utf-8")
+
+            tok = MedhaBPETokenizer()
+            tok.train([raw.read_text(encoding="utf-8")], vocab_size=320, min_frequency=1, verbose=False)
+            tok_path = tmp / "tok.json"
+            tok.save(tok_path)
+
+            train_npy, val_npy = tokenize_corpus_to_npy(
+                input_path=raw,
+                tokenizer_path=tok_path,
+                output_path=tmp / "train.npy",
+                val_output_path=tmp / "val.npy",
+                val_ratio=0.3,
+                deduplicate=True,
+            )
+            self.assertTrue(train_npy.exists())
+            self.assertIsNotNone(val_npy)
+            assert val_npy is not None
+            self.assertTrue(val_npy.exists())
 
     def test_end_to_end_stages_and_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

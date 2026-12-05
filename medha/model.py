@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from medha.attention import CausalSelfAttention
 from medha.config import MedhaConfig
@@ -91,16 +92,29 @@ class MedhaModel(nn.Module):
         x = self.embed_dropout(self.embed_tokens(input_ids))
 
         next_cache: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = [] if use_cache else None
+        use_ckpt = self.config.gradient_checkpointing and self.training and not use_cache
         for idx, layer in enumerate(self.layers):
             layer_past = past_key_values[idx] if past_key_values is not None else None
-            x, present_kv = layer(
-                x,
-                cos=cos,
-                sin=sin,
-                attention_mask=attention_mask,
-                past_kv=layer_past,
-                use_cache=use_cache,
-            )
+            if use_ckpt:
+                x, present_kv = checkpoint(
+                    lambda inp, c, s, mask, _layer=layer: _layer(
+                        inp, cos=c, sin=s, attention_mask=mask, past_kv=None, use_cache=False
+                    ),
+                    x,
+                    cos,
+                    sin,
+                    attention_mask,
+                    use_reentrant=False,
+                )
+            else:
+                x, present_kv = layer(
+                    x,
+                    cos=cos,
+                    sin=sin,
+                    attention_mask=attention_mask,
+                    past_kv=layer_past,
+                    use_cache=use_cache,
+                )
             if use_cache and next_cache is not None and present_kv is not None:
                 next_cache.append(present_kv)
 
