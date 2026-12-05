@@ -33,6 +33,7 @@ class MedhaBlock(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
@@ -40,6 +41,7 @@ class MedhaBlock(nn.Module):
             self.attn_norm(x),
             cos=cos,
             sin=sin,
+            attention_mask=attention_mask,
             past_kv=past_kv,
             use_cache=use_cache,
         )
@@ -70,6 +72,7 @@ class MedhaModel(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         use_cache: bool = False,
     ) -> Tuple[torch.Tensor, Optional[List[Tuple[torch.Tensor, torch.Tensor]]]]:
@@ -94,6 +97,7 @@ class MedhaModel(nn.Module):
                 x,
                 cos=cos,
                 sin=sin,
+                attention_mask=attention_mask,
                 past_kv=layer_past,
                 use_cache=use_cache,
             )
@@ -146,12 +150,14 @@ class MedhaForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         labels: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         use_cache: bool = False,
         ignore_index: int = -100,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[List[Tuple[torch.Tensor, torch.Tensor]]]]:
         hidden_states, next_cache = self.model(
             input_ids=input_ids,
+            attention_mask=attention_mask,
             past_key_values=past_key_values,
             use_cache=use_cache,
         )

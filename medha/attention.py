@@ -34,6 +34,7 @@ class CausalSelfAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
@@ -57,12 +58,25 @@ class CausalSelfAttention(nn.Module):
             k = k.repeat_interleave(self.num_kv_groups, dim=1)
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
 
+        sdpa_mask = None
         is_causal = past_kv is None and seq_len > 1
+        if attention_mask is not None and past_kv is None:
+            # attention_mask: [batch, seq_len] where True/1 = valid token, False/0 = pad
+            key_mask = attention_mask.to(dtype=torch.bool).unsqueeze(1).unsqueeze(2)  # [B, 1, 1, S]
+            if seq_len > 1:
+                causal_mask = torch.ones(
+                    (seq_len, seq_len), dtype=torch.bool, device=x.device
+                ).tril()
+                sdpa_mask = key_mask & causal_mask.unsqueeze(0).unsqueeze(0)
+            else:
+                sdpa_mask = key_mask
+            is_causal = False
+
         attn_out = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            attn_mask=None,
+            attn_mask=sdpa_mask,
             dropout_p=self.dropout if self.training else 0.0,
             is_causal=is_causal,
         )

@@ -69,3 +69,17 @@ def load_checkpoint(
         "metadata": payload.get("metadata", {}),
     }
     return model, info
+
+
+def load_optimizer_state(
+    path: str | Path,
+    optimizer: torch.optim.Optimizer,
+    device: str | torch.device = "cpu",
+) -> bool:
+    """Restore optimizer state dict from a MEDHA checkpoint if present."""
+    payload = torch.load(path, map_location=device, weights_only=False)
+    state = payload.get("optimizer_state_dict")
+    if state is None:
+        return False
+    optimizer.load_state_dict(state)
+    return True

@@ -19,6 +19,7 @@ def generate(
     temperature: float = 0.8,
     top_k: int = 40,
     top_p: float = 0.95,
+    repetition_penalty: float = 1.0,
     eos_token_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Autoregressively generate token IDs using KV caching."""
@@ -44,7 +45,17 @@ def generate(
         if generated.shape[1] >= max_seq_len:
             break
 
-        next_logits = logits[:, -1, :]
+        next_logits = logits[:, -1, :].clone()
+
+        if repetition_penalty != 1.0:
+            for batch_idx in range(generated.shape[0]):
+                seen_tokens = torch.unique(generated[batch_idx])
+                scores = next_logits[batch_idx, seen_tokens]
+                next_logits[batch_idx, seen_tokens] = torch.where(
+                    scores < 0,
+                    scores * repetition_penalty,
+                    scores / repetition_penalty,
+                )
 
         if temperature <= 0.0:
             next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
@@ -92,6 +103,7 @@ def generate_text(
     temperature: float = 0.8,
     top_k: int = 40,
     top_p: float = 0.95,
+    repetition_penalty: float = 1.0,
     device: Optional[torch.device] = None,
 ) -> str:
     """Encode prompt, run MEDHA generation, and decode output."""
@@ -108,6 +120,7 @@ def generate_text(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
+        repetition_penalty=repetition_penalty,
         eos_token_id=tokenizer.eos_id,
     )
     return tokenizer.decode(output_ids[0].tolist(), skip_special_tokens=True)

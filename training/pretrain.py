@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import random
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ from data.dataset import PretrainTokenDataset
 from medha.config import load_config
 from medha.model import MedhaForCausalLM
 from medha.tokenizer import MedhaBPETokenizer
-from training.checkpoint import save_checkpoint
+from training.checkpoint import load_checkpoint, load_optimizer_state, save_checkpoint
 from training.optimizer import build_optimizer, get_cosine_lr
 
 
@@ -37,11 +38,53 @@ def get_amp_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
     return torch.float32
 
 
+def _load_pretrain_dataset(
+    path: str | Path,
+    tokenizer: MedhaBPETokenizer,
+    seq_len: int,
+) -> PretrainTokenDataset:
+    p = Path(path)
+    if p.suffix == ".npy":
+        return PretrainTokenDataset.from_npy(p, seq_len=seq_len)
+    return PretrainTokenDataset.from_text_file(p, tokenizer=tokenizer, seq_len=seq_len)
+
+
+@torch.no_grad()
+def _evaluate_val_loss(
+    model: MedhaForCausalLM,
+    val_loader: DataLoader,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    max_batches: int = 20,
+) -> float:
+    model.eval()
+    total_loss = 0.0
+    batches = 0
+    for input_ids, labels in val_loader:
+        input_ids = input_ids.to(device)
+        labels = labels.to(device)
+        with torch.autocast(
+            device_type=device.type,
+            dtype=amp_dtype,
+            enabled=(amp_dtype != torch.float32),
+        ):
+            _, loss, _ = model(input_ids=input_ids, labels=labels)
+        if loss is not None:
+            total_loss += loss.item()
+            batches += 1
+        if batches >= max_batches:
+            break
+    model.train()
+    return total_loss / max(1, batches)
+
+
 def pretrain(
     config_path: str | Path,
     tokenizer_path: str | Path,
     data_path: str | Path,
     max_steps_override: int | None = None,
+    val_data_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
 ) -> Path:
     cfg = load_config(config_path)
     set_seed(cfg.training.seed)
@@ -55,13 +98,7 @@ def pretrain(
             f"Tokenizer vocab_size ({tokenizer.vocab_size}) exceeds model vocab_size ({cfg.model.vocab_size})"
         )
 
-    data_p = Path(data_path)
-    if data_p.suffix == ".npy":
-        dataset = PretrainTokenDataset.from_npy(data_p, seq_len=cfg.model.max_seq_len)
-    else:
-        dataset = PretrainTokenDataset.from_text_file(
-            data_p, tokenizer=tokenizer, seq_len=cfg.model.max_seq_len
-        )
+    dataset = _load_pretrain_dataset(data_path, tokenizer=tokenizer, seq_len=cfg.model.max_seq_len)
 
     dataloader = DataLoader(
         dataset,
@@ -70,9 +107,23 @@ def pretrain(
         drop_last=False,
     )
 
-    model = MedhaForCausalLM(cfg.model).to(device)
+    val_loader: DataLoader | None = None
+    if val_data_path is not None:
+        val_dataset = _load_pretrain_dataset(
+            val_data_path, tokenizer=tokenizer, seq_len=cfg.model.max_seq_len
+        )
+        val_loader = DataLoader(val_dataset, batch_size=cfg.training.batch_size, shuffle=False)
+
+    start_step = 0
+    if resume_from is not None:
+        model, ckpt_info = load_checkpoint(resume_from, device=device)
+        start_step = int(ckpt_info.get("step", 0))
+        print(f"[MEDHA] Resuming {model.config.name} from {resume_from} at step {start_step}")
+    else:
+        model = MedhaForCausalLM(cfg.model).to(device)
+        print(f"[MEDHA] Initialized {cfg.model.name} from scratch on {device}")
+
     param_count = model.count_parameters()
-    print(f"[MEDHA] Initialized {cfg.model.name} from scratch on {device}")
     print(f"[MEDHA] Exact trainable parameters: {param_count:,}")
 
     optimizer = build_optimizer(
@@ -81,6 +132,8 @@ def pretrain(
         weight_decay=cfg.training.weight_decay,
         betas=(cfg.training.beta1, cfg.training.beta2),
     )
+    if resume_from is not None:
+        load_optimizer_state(resume_from, optimizer=optimizer, device=device)
 
     max_steps = max_steps_override if max_steps_override is not None else cfg.training.max_steps
     ckpt_dir = Path(cfg.training.checkpoint_dir)
@@ -92,7 +145,7 @@ def pretrain(
     last_loss = 0.0
     start_time = time.time()
 
-    for step in range(max_steps):
+    for step in range(start_step, max_steps):
         lr = get_cosine_lr(
             step=step,
             warmup_steps=cfg.training.warmup_steps,
@@ -132,12 +185,19 @@ def pretrain(
         optimizer.step()
         last_loss = accum_loss
 
-        if (step + 1) % cfg.training.log_interval == 0 or step == 0 or step == max_steps - 1:
+        if (step + 1) % cfg.training.log_interval == 0 or step == start_step or step == max_steps - 1:
             elapsed = time.time() - start_time
             print(
                 f"step {step + 1:>5}/{max_steps} | loss {last_loss:.4f} | "
                 f"lr {lr:.2e} | elapsed {elapsed:.1f}s"
             )
+
+        if val_loader is not None and (
+            (step + 1) % cfg.training.eval_interval == 0 or step == max_steps - 1
+        ):
+            val_loss = _evaluate_val_loss(model, val_loader, device=device, amp_dtype=amp_dtype)
+            val_ppl = math.exp(min(val_loss, 20.0))
+            print(f"[VAL] step {step + 1:>5}/{max_steps} | val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}")
 
         if (step + 1) % cfg.training.save_interval == 0:
             ckpt_path = ckpt_dir / f"medha_step_{step + 1}.pt"
@@ -167,6 +227,8 @@ def main() -> None:
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config")
     parser.add_argument("--tokenizer", type=str, required=True, help="Path to MEDHA tokenizer JSON")
     parser.add_argument("--data", type=str, required=True, help="Path to .npy or .txt training data")
+    parser.add_argument("--val-data", type=str, default=None, help="Optional .npy or .txt validation data")
+    parser.add_argument("--resume", type=str, default=None, help="Optional checkpoint path to resume from")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max training steps")
     args = parser.parse_args()
 
@@ -175,6 +237,8 @@ def main() -> None:
         tokenizer_path=args.tokenizer,
         data_path=args.data,
         max_steps_override=args.max_steps,
+        val_data_path=args.val_data,
+        resume_from=args.resume,
     )
 
 

@@ -64,9 +64,10 @@ def finetune(
 
         input_ids = input_ids.to(device)
         labels = labels.to(device)
+        attention_mask = input_ids != tokenizer.pad_id
 
         optimizer.zero_grad(set_to_none=True)
-        _, loss, _ = model(input_ids=input_ids, labels=labels)
+        _, loss, _ = model(input_ids=input_ids, labels=labels, attention_mask=attention_mask)
         assert loss is not None
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)

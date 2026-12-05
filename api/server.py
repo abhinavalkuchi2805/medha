@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+import time
+import uuid
+from typing import List, Optional
 
 import torch
 from fastapi import FastAPI, HTTPException
@@ -28,11 +30,27 @@ class GenerateRequest(BaseModel):
     temperature: float = 0.8
     top_k: int = 40
     top_p: float = 0.95
+    repetition_penalty: float = 1.1
 
 
 class GenerateResponse(BaseModel):
     model: str
     text: str
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = "medha"
+    messages: List[ChatMessage]
+    max_tokens: int = 64
+    temperature: float = 0.8
+    top_k: int = 40
+    top_p: float = 0.95
+    repetition_penalty: float = 1.1
 
 
 @app.on_event("startup")
@@ -67,6 +85,55 @@ def generate_endpoint(req: GenerateRequest) -> GenerateResponse:
         temperature=req.temperature,
         top_k=req.top_k,
         top_p=req.top_p,
+        repetition_penalty=req.repetition_penalty,
         device=_DEVICE,
     )
     return GenerateResponse(model=_MODEL.config.name, text=text)
+
+
+def _format_chat_prompt(messages: List[ChatMessage]) -> str:
+    """Format OpenAI-style chat messages into a structured MEDHA prompt."""
+    parts = [f"{msg.role.capitalize()}:\n{msg.content}" for msg in messages]
+    parts.append("Assistant:\n")
+    return "\n\n".join(parts)
+
+
+@app.post("/v1/chat/completions")
+def chat_completions(req: ChatCompletionRequest) -> dict:
+    if _MODEL is None or _TOKENIZER is None:
+        raise HTTPException(status_code=503, detail="MEDHA model/tokenizer not loaded")
+
+    prompt = _format_chat_prompt(req.messages)
+    full_text = generate_text(
+        model=_MODEL,
+        tokenizer=_TOKENIZER,
+        prompt=prompt,
+        max_new_tokens=req.max_tokens,
+        temperature=req.temperature,
+        top_k=req.top_k,
+        top_p=req.top_p,
+        repetition_penalty=req.repetition_penalty,
+        device=_DEVICE,
+    )
+    completion = full_text[len(prompt):].strip() if full_text.startswith(prompt) else full_text
+    prompt_tokens = len(_TOKENIZER.encode(prompt, add_bos=True, add_eos=False))
+    completion_tokens = len(_TOKENIZER.encode(completion, add_bos=False, add_eos=False))
+
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": _MODEL.config.name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": completion},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
