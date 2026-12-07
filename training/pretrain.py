@@ -135,7 +135,13 @@ def pretrain(
 
     start_step = 0
     if resume_from is not None:
-        raw_model, ckpt_info = load_checkpoint(resume_from, device=device)
+        raw_model, ckpt_info = load_checkpoint(
+            resume_from,
+            device=device,
+            max_seq_len=cfg.model.max_seq_len,
+            rope_scaling_type=cfg.model.rope_scaling_type,
+            rope_scaling_factor=cfg.model.rope_scaling_factor,
+        )
         start_step = int(ckpt_info.get("step", 0))
         if is_main:
             print(f"[MEDHA] Resuming {raw_model.config.name} from {resume_from} at step {start_step}")

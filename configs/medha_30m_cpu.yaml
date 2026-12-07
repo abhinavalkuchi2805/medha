@@ -1,0 +1,45 @@
+# MEDHA 30M CPU Configuration (~31.47M exact parameters)
+# Independent Transformer architecture — zero pretrained dependencies
+
+model:
+  name: medha-30m-cpu
+  vocab_size: 8192
+  hidden_dim: 512
+  num_layers: 8
+  num_heads: 8
+  num_kv_heads: 8
+  intermediate_dim: 1536
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_embeddings: true
+  init_std: 0.02
+
+tokenizer:
+  type: medha-bpe
+  vocab_size: 8192
+  min_frequency: 2
+  special_tokens:
+    - "<|pad|>"
+    - "<|bos|>"
+    - "<|eos|>"
+    - "<|unk|>"
+
+training:
+  seed: 42
+  batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 3.0e-4
+  min_learning_rate: 3.0e-5
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  warmup_steps: 50
+  max_steps: 500
+  log_interval: 10
+  save_interval: 100
+  eval_interval: 100
+  dtype: float32
+  checkpoint_dir: experiments/medha_30m_cpu/checkpoints

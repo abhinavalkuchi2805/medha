@@ -47,8 +47,17 @@ def load_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
     optimizer: Optional[torch.optim.Optimizer] = None,
+    max_seq_len: Optional[int] = None,
+    rope_scaling_type: Optional[str] = None,
+    rope_scaling_factor: Optional[float] = None,
 ) -> Tuple[MedhaForCausalLM, Dict[str, Any]]:
-    """Load MEDHA model and checkpoint metadata from disk."""
+    """Load MEDHA model and checkpoint metadata from disk.
+
+    Optionally overrides ``max_seq_len``, ``rope_scaling_type``, and
+    ``rope_scaling_factor``. When extending beyond the checkpoint's trained
+    ``max_seq_len`` without explicit scaling settings, YaRN RoPE scaling is
+    applied automatically.
+    """
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(
@@ -56,6 +65,21 @@ def load_checkpoint(
         )
 
     config = MedhaConfig.from_dict(payload["config"])
+    orig_max_seq_len = config.max_seq_len
+
+    if max_seq_len is not None and max_seq_len != orig_max_seq_len:
+        config.max_seq_len = max_seq_len
+        if max_seq_len > orig_max_seq_len:
+            if rope_scaling_type is None and config.rope_scaling_type is None:
+                rope_scaling_type = "yarn"
+            if rope_scaling_factor is None and config.rope_scaling_factor == 1.0:
+                rope_scaling_factor = max_seq_len / orig_max_seq_len
+
+    if rope_scaling_type is not None:
+        config.rope_scaling_type = rope_scaling_type
+    if rope_scaling_factor is not None:
+        config.rope_scaling_factor = rope_scaling_factor
+
     model = MedhaForCausalLM(config).to(device)
     model.load_state_dict(payload["model_state_dict"])
 

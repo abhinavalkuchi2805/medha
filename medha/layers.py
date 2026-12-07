@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+import math
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -28,17 +29,35 @@ def precompute_rope_freqs(
     max_seq_len: int,
     theta: float = 10000.0,
     device: torch.device | None = None,
+    scaling_type: Optional[str] = None,
+    scaling_factor: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Precompute cosine and sine tables for Rotary Position Embeddings (RoPE)."""
+    """Precompute cosine and sine tables for Rotary Position Embeddings (RoPE).
+
+    Supports optional NTK-aware base scaling ('ntk') and YaRN frequency
+    interpolation ('yarn') when scaling_factor > 1.0.
+    """
     if head_dim % 2 != 0:
         raise ValueError(f"head_dim ({head_dim}) must be even for RoPE")
 
-    inv_freq = 1.0 / (
-        theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim)
-    )
+    effective_theta = theta
+    if scaling_type == "ntk" and scaling_factor > 1.0 and head_dim > 2:
+        effective_theta = theta * (scaling_factor ** (head_dim / (head_dim - 2)))
+
+    dim_indices = torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
+    inv_freq = 1.0 / (effective_theta ** (dim_indices / head_dim))
+
+    mscale = 1.0
+    if scaling_type == "yarn" and scaling_factor > 1.0:
+        # YaRN: blend linear interpolation for low freqs with unscaled high freqs
+        ramp = dim_indices / max(1, head_dim - 2)
+        inv_freq_interp = inv_freq / scaling_factor
+        inv_freq = (1.0 - ramp) * inv_freq + ramp * inv_freq_interp
+        mscale = 0.1 * math.log(scaling_factor) + 1.0
+
     positions = torch.arange(max_seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(positions, inv_freq)  # [max_seq_len, head_dim // 2]
-    return torch.cos(freqs), torch.sin(freqs)
+    return torch.cos(freqs) * mscale, torch.sin(freqs) * mscale
 
 
 def apply_rope(

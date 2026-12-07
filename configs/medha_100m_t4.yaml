@@ -9,7 +9,7 @@ model:
   num_heads: 12
   num_kv_heads: 4
   intermediate_dim: 2048
-  max_seq_len: 1024
+  max_seq_len: 2048
   rope_theta: 10000.0
   norm_eps: 1.0e-6
   dropout: 0.0

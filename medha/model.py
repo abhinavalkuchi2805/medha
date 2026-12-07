@@ -66,6 +66,59 @@ class MedhaModel(nn.Module):
             head_dim=config.head_dim,
             max_seq_len=config.max_seq_len,
             theta=config.rope_theta,
+            scaling_type=config.rope_scaling_type,
+            scaling_factor=config.rope_scaling_factor,
+        )
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+    def extend_context(
+        self,
+        max_seq_len: int,
+        rope_scaling_type: Optional[str] = None,
+        rope_scaling_factor: Optional[float] = None,
+    ) -> None:
+        """Extend (or resize) the model's RoPE context window in-place.
+
+        When increasing max_seq_len beyond the current length without explicit
+        scaling parameters, YaRN RoPE scaling is enabled automatically.
+        """
+        if max_seq_len < 1:
+            raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+
+        orig_max_seq_len = self.config.max_seq_len
+        if max_seq_len > orig_max_seq_len:
+            if rope_scaling_type is None and self.config.rope_scaling_type is None:
+                rope_scaling_type = "yarn"
+            if rope_scaling_factor is None and self.config.rope_scaling_factor == 1.0:
+                rope_scaling_factor = max_seq_len / orig_max_seq_len
+
+        new_scaling_type = (
+            rope_scaling_type if rope_scaling_type is not None else self.config.rope_scaling_type
+        )
+        new_scaling_factor = (
+            rope_scaling_factor
+            if rope_scaling_factor is not None
+            else self.config.rope_scaling_factor
+        )
+        if new_scaling_type not in (None, "ntk", "yarn"):
+            raise ValueError(
+                f"rope_scaling_type must be None, 'ntk', or 'yarn', got {new_scaling_type!r}"
+            )
+        if new_scaling_factor < 1.0:
+            raise ValueError(f"rope_scaling_factor must be >= 1.0, got {new_scaling_factor}")
+
+        self.config.max_seq_len = max_seq_len
+        self.config.rope_scaling_type = new_scaling_type
+        self.config.rope_scaling_factor = new_scaling_factor
+
+        cos, sin = precompute_rope_freqs(
+            head_dim=self.config.head_dim,
+            max_seq_len=max_seq_len,
+            theta=self.config.rope_theta,
+            device=self.rope_cos.device,
+            scaling_type=new_scaling_type,
+            scaling_factor=new_scaling_factor,
         )
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
@@ -159,6 +212,19 @@ class MedhaForCausalLM(nn.Module):
             seen.add(id(p))
             total += p.numel()
         return total
+
+    def extend_context(
+        self,
+        max_seq_len: int,
+        rope_scaling_type: Optional[str] = None,
+        rope_scaling_factor: Optional[float] = None,
+    ) -> None:
+        """Extend (or resize) the model's context window using RoPE scaling."""
+        self.model.extend_context(
+            max_seq_len=max_seq_len,
+            rope_scaling_type=rope_scaling_type,
+            rope_scaling_factor=rope_scaling_factor,
+        )
 
     def forward(
         self,

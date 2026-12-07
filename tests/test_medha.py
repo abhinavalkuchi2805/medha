@@ -30,7 +30,7 @@ class TestMedhaArchitecture(unittest.TestCase):
     def test_tiny_model_forward_and_tied_weights(self) -> None:
         cfg = MedhaConfig(
             name="medha-test",
-            vocab_size=256,
+            vocab_size=300,
             hidden_dim=64,
             num_layers=2,
             num_heads=4,
@@ -328,6 +328,194 @@ class TestMedhaTokenizerAndPipelines(unittest.TestCase):
             self.assertEqual(payload["object"], "chat.completion")
             self.assertEqual(len(payload["choices"]), 1)
             self.assertIn("usage", payload)
+
+            # Streaming SSE endpoints
+            stream_gen = client.post(
+                "/generate", json={"prompt": "MEDHA", "max_new_tokens": 4, "stream": True}
+            )
+            self.assertEqual(stream_gen.status_code, 200)
+            self.assertIn("data: [DONE]", stream_gen.text)
+
+            stream_chat = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "medha-tiny",
+                    "messages": [{"role": "user", "content": "What is MEDHA?"}],
+                    "max_tokens": 4,
+                    "stream": True,
+                },
+            )
+            self.assertEqual(stream_chat.status_code, 200)
+            self.assertIn("chat.completion.chunk", stream_chat.text)
+            self.assertIn("data: [DONE]", stream_chat.text)
+
+
+class TestMedhaEnhancements(unittest.TestCase):
+    def test_qk_norm_and_rope_scaling(self) -> None:
+        for scaling_type in ("ntk", "yarn"):
+            cfg = MedhaConfig(
+                name=f"medha-{scaling_type}",
+                vocab_size=128,
+                hidden_dim=64,
+                num_layers=2,
+                num_heads=4,
+                num_kv_heads=2,
+                intermediate_dim=128,
+                max_seq_len=64,
+                qk_norm=True,
+                rope_scaling_type=scaling_type,
+                rope_scaling_factor=2.0,
+            )
+            model = MedhaForCausalLM(cfg)
+            x = torch.randint(0, cfg.vocab_size, (2, 16))
+            logits, loss, _ = model(x, labels=x)
+            self.assertEqual(logits.shape, (2, 16, cfg.vocab_size))
+            self.assertIsNotNone(loss)
+            loss.backward()
+
+    def test_lora_apply_and_merge(self) -> None:
+        from medha.lora import apply_lora, count_trainable_parameters, merge_lora
+
+        cfg = MedhaConfig(
+            vocab_size=128,
+            hidden_dim=64,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=4,
+            intermediate_dim=128,
+            max_seq_len=32,
+        )
+        model = MedhaForCausalLM(cfg)
+        x = torch.randint(0, cfg.vocab_size, (1, 8))
+        model.eval()
+        with torch.no_grad():
+            base_logits, _, _ = model(x)
+
+        replaced = apply_lora(model, rank=4, alpha=8.0)
+        self.assertEqual(replaced, 8)  # 4 proj * 2 layers
+        trainable, total = count_trainable_parameters(model)
+        self.assertGreater(trainable, 0)
+        self.assertLess(trainable, total)
+
+        # Zero-initialized lora_B preserves base output before training
+        with torch.no_grad():
+            lora_logits, _, _ = model(x)
+        self.assertTrue(torch.allclose(base_logits, lora_logits, atol=1e-5))
+
+        merged = merge_lora(model)
+        self.assertEqual(merged, 8)
+
+    def test_int8_quantization_cpu(self) -> None:
+        from medha.quantization import quantize_model_int8
+
+        cfg = MedhaConfig(
+            vocab_size=128,
+            hidden_dim=64,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=4,
+            intermediate_dim=128,
+            max_seq_len=32,
+        )
+        model = MedhaForCausalLM(cfg)
+        q_model = quantize_model_int8(model)
+        x = torch.randint(0, cfg.vocab_size, (1, 8))
+        with torch.no_grad():
+            logits, _, _ = q_model(x)
+        self.assertEqual(logits.shape, (1, 8, cfg.vocab_size))
+
+    def test_prepare_corpus_local(self) -> None:
+        from scripts.prepare_corpus import prepare_corpus
+        from data.dataset import PretrainTokenDataset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg_path = tmp / "cfg.yaml"
+            cfg_path.write_text(
+                (ROOT / "configs" / "medha_30m_cpu.yaml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            corpus = tmp / "corpus.txt"
+            corpus.write_text(
+                "\n\n".join(f"MEDHA document {i} is an independent language model." for i in range(20)),
+                encoding="utf-8",
+            )
+            out_dir = tmp / "prepared"
+            prepare_corpus(config_path=cfg_path, output_dir=out_dir, input_path=corpus, val_ratio=0.1)
+            self.assertTrue((out_dir / "tokenizer.json").exists())
+            self.assertTrue((out_dir / "train.npy").exists())
+            ds = PretrainTokenDataset.from_npy(out_dir / "train.npy", seq_len=16)
+            self.assertGreater(len(ds), 0)
+            if hasattr(ds.tokens, "_mmap") and ds.tokens._mmap is not None:
+                ds.tokens._mmap.close()
+            del ds
+
+    def test_extend_context_and_checkpoint_override(self) -> None:
+        from training.checkpoint import load_checkpoint, save_checkpoint
+
+        cfg = MedhaConfig(
+            vocab_size=128,
+            hidden_dim=64,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=4,
+            intermediate_dim=128,
+            max_seq_len=32,
+        )
+        model = MedhaForCausalLM(cfg)
+        model.extend_context(128)
+        self.assertEqual(model.config.max_seq_len, 128)
+        self.assertEqual(model.config.rope_scaling_type, "yarn")
+        self.assertAlmostEqual(model.config.rope_scaling_factor, 4.0)
+
+        x = torch.randint(0, cfg.vocab_size, (1, 96))
+        with torch.no_grad():
+            logits, _, _ = model(x)
+        self.assertEqual(logits.shape, (1, 96, cfg.vocab_size))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "ckpt.pt"
+            base_model = MedhaForCausalLM(
+                MedhaConfig(
+                    vocab_size=128,
+                    hidden_dim=64,
+                    num_layers=2,
+                    num_heads=4,
+                    num_kv_heads=4,
+                    intermediate_dim=128,
+                    max_seq_len=32,
+                )
+            )
+            save_checkpoint(ckpt_path, base_model, step=1)
+            extended_model, _ = load_checkpoint(ckpt_path, max_seq_len=128)
+            self.assertEqual(extended_model.config.max_seq_len, 128)
+            self.assertEqual(extended_model.config.rope_scaling_type, "yarn")
+            self.assertAlmostEqual(extended_model.config.rope_scaling_factor, 4.0)
+            with torch.no_grad():
+                ext_logits, _, _ = extended_model(x)
+            self.assertEqual(ext_logits.shape, (1, 96, 128))
+
+    def test_trim_messages_to_context(self) -> None:
+        from api.server import ChatMessage, _trim_messages_to_context
+
+        tok = MedhaBPETokenizer()
+        tok.train(
+            texts=[
+                "MEDHA assistant conversation test system prompt user turn assistant reply " * 20
+            ],
+            vocab_size=300,
+            min_frequency=1,
+        )
+        messages = [
+            ChatMessage(role="system", content="You are MEDHA."),
+            ChatMessage(role="user", content="First old message " * 10),
+            ChatMessage(role="assistant", content="First old reply " * 10),
+            ChatMessage(role="user", content="Latest question?"),
+        ]
+        trimmed = _trim_messages_to_context(messages, tok, max_seq_len=80, max_new_tokens=20)
+        self.assertEqual(trimmed[0].role, "system")
+        self.assertEqual(trimmed[-1].content, "Latest question?")
+        self.assertLess(len(trimmed), len(messages))
 
 
 if __name__ == "__main__":

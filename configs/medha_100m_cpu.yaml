@@ -1,0 +1,46 @@
+# MEDHA 100M CPU Configuration (CPU-adapted from medha_100m_t4.yaml)
+# Independent Transformer architecture — zero pretrained dependencies
+
+model:
+  name: medha-100m-cpu
+  vocab_size: 16384
+  hidden_dim: 768
+  num_layers: 12
+  num_heads: 12
+  num_kv_heads: 4
+  intermediate_dim: 2048
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_embeddings: true
+  init_std: 0.02
+  gradient_checkpointing: true
+
+tokenizer:
+  type: medha-bpe
+  vocab_size: 16384
+  min_frequency: 2
+  special_tokens:
+    - "<|pad|>"
+    - "<|bos|>"
+    - "<|eos|>"
+    - "<|unk|>"
+
+training:
+  seed: 42
+  batch_size: 2
+  gradient_accumulation_steps: 16
+  learning_rate: 4.0e-4
+  min_learning_rate: 4.0e-5
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  warmup_steps: 200
+  max_steps: 5000
+  log_interval: 25
+  save_interval: 250
+  eval_interval: 250
+  dtype: float32
+  checkpoint_dir: experiments/medha_100m_cpu/checkpoints

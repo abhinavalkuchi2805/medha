@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import yaml
 
 
@@ -17,13 +17,16 @@ class MedhaConfig:
     num_heads: int = 6
     num_kv_heads: int = 6
     intermediate_dim: int = 1024
-    max_seq_len: int = 512
+    max_seq_len: int = 2048
     rope_theta: float = 10000.0
     norm_eps: float = 1.0e-6
     dropout: float = 0.0
     tie_embeddings: bool = True
     init_std: float = 0.02
     gradient_checkpointing: bool = False
+    qk_norm: bool = False
+    rope_scaling_type: Optional[str] = None
+    rope_scaling_factor: float = 1.0
 
     def __post_init__(self) -> None:
         if self.hidden_dim % self.num_heads != 0:
@@ -33,6 +36,14 @@ class MedhaConfig:
         if self.num_heads % self.num_kv_heads != 0:
             raise ValueError(
                 f"num_heads ({self.num_heads}) must be divisible by num_kv_heads ({self.num_kv_heads})"
+            )
+        if self.rope_scaling_type not in (None, "ntk", "yarn"):
+            raise ValueError(
+                f"rope_scaling_type must be None, 'ntk', or 'yarn', got {self.rope_scaling_type!r}"
+            )
+        if self.rope_scaling_factor < 1.0:
+            raise ValueError(
+                f"rope_scaling_factor must be >= 1.0, got {self.rope_scaling_factor}"
             )
 
     @property

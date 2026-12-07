@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from medha.config import MedhaConfig
-from medha.layers import apply_rope
+from medha.layers import RMSNorm, apply_rope
 
 
 class CausalSelfAttention(nn.Module):
@@ -27,6 +27,8 @@ class CausalSelfAttention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_dim, self.num_kv_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(config.hidden_dim, self.num_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.norm_eps) if config.qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=config.norm_eps) if config.qk_norm else None
         self.resid_dropout = nn.Dropout(config.dropout) if config.dropout > 0.0 else nn.Identity()
 
     def forward(
@@ -43,6 +45,10 @@ class CausalSelfAttention(nn.Module):
         q = self.q_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(batch_size, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(batch_size, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)

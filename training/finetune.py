@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 
 from data.dataset import RAGFineTuneDataset
 from medha.config import load_config
+from medha.lora import apply_lora, count_trainable_parameters, merge_lora
 from medha.tokenizer import MedhaBPETokenizer
 from training.checkpoint import load_checkpoint, save_checkpoint
 from training.optimizer import build_optimizer, get_cosine_lr
@@ -22,13 +23,29 @@ def finetune(
     jsonl_path: str | Path,
     output_path: str | Path,
     max_steps: int = 100,
+    lora_rank: int = 0,
+    lora_alpha: float = 16.0,
 ) -> Path:
     cfg = load_config(config_path)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     tokenizer = MedhaBPETokenizer.load(tokenizer_path)
-    model, info = load_checkpoint(checkpoint_path, device=device)
+    model, info = load_checkpoint(
+        checkpoint_path,
+        device=device,
+        max_seq_len=cfg.model.max_seq_len,
+        rope_scaling_type=cfg.model.rope_scaling_type,
+        rope_scaling_factor=cfg.model.rope_scaling_factor,
+    )
     print(f"[MEDHA] Loaded Stage 1 checkpoint (step={info['step']}) for RAG fine-tuning")
+
+    if lora_rank > 0:
+        adapted = apply_lora(model, rank=lora_rank, alpha=lora_alpha)
+        trainable, total = count_trainable_parameters(model)
+        print(
+            f"[MEDHA] LoRA enabled (rank={lora_rank}, alpha={lora_alpha}, "
+            f"layers={adapted}, trainable={trainable:,}/{total:,})"
+        )
 
     dataset = RAGFineTuneDataset.from_jsonl(
         jsonl_path, tokenizer=tokenizer, max_seq_len=cfg.model.max_seq_len
@@ -77,6 +94,10 @@ def finetune(
         if (step + 1) % 10 == 0 or step == max_steps - 1:
             print(f"[RAG-FT] step {step + 1}/{max_steps} | loss {last_loss:.4f}")
 
+    if lora_rank > 0:
+        merged = merge_lora(model)
+        print(f"[MEDHA] Merged {merged} LoRA layers into base weights")
+
     return save_checkpoint(
         path=output_path,
         model=model,
@@ -95,8 +116,19 @@ def main() -> None:
     parser.add_argument("--data", type=str, required=True, help="JSONL file with context/question/answer")
     parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--max-steps", type=int, default=100)
+    parser.add_argument("--lora-rank", type=int, default=0, help="Enable LoRA when > 0")
+    parser.add_argument("--lora-alpha", type=float, default=16.0)
     args = parser.parse_args()
-    finetune(args.config, args.checkpoint, args.tokenizer, args.data, args.output, args.max_steps)
+    finetune(
+        args.config,
+        args.checkpoint,
+        args.tokenizer,
+        args.data,
+        args.output,
+        args.max_steps,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+    )
 
 
 if __name__ == "__main__":
